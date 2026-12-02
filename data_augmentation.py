@@ -7,6 +7,7 @@ import torch
 from monai.transforms import (
     EnsureTyped,
     RandAdjustContrastd,
+    RandAffined,
     RandBiasFieldd,
     RandFlipd,
     RandGaussianNoised,
@@ -16,7 +17,6 @@ from monai.transforms import (
     RandRotated,
     RandScaleIntensityd,
     RandShiftIntensityd,
-    RandSpatialCropd,
     RandZoomd,
 )
 from torch import Tensor
@@ -64,8 +64,13 @@ class PairedAugmentation:
                 keep_size=True,
                 prob=1.0,
             ),
-            RandSpatialCropd(
-                keys, roi_size=tuple(spatial_size), random_center=True, random_size=False
+            RandAffined(
+                keys,
+                spatial_size=tuple(spatial_size),
+                translate_range=tuple(0.1 * size for size in spatial_size),
+                mode=("bilinear", "nearest"),
+                padding_mode="zeros",
+                prob=1.0,
             ),
         )
         self.intensity = (

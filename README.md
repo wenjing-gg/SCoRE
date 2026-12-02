@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <em>Segmentation logits connect tumor delineation to regional evidence aggregation for metastatic assessment.</em><br>
+  <em>Figure 2 of the manuscript. Segmentation logits connect tumor delineation to regional evidence aggregation for metastatic assessment.</em><br>
   <a href="assets/SCoRE.png">View the full-resolution framework</a>
 </p>
 
@@ -103,30 +103,93 @@ localization stage with the joint model. Trained parameters are loaded through
 
 ### Training configuration
 
-| Setting | Default |
+The settings below follow Section IV-B of the manuscript.
+
+| Setting | Configuration |
 | --- | --- |
+| Framework / reported training hardware | PyTorch 2.4.0 / NVIDIA RTX 4090 (24 GB) |
+| Backbone initialization | Public SwinUNETR pretrained weights, loaded before freezing early SwinViT stages |
+| Trainable components | Deeper encoder stages, auxiliary student heads, ICR, decoder, WRT-FPN, KV-MoE, and task uncertainties |
 | Optimizer | AdamW |
 | Epochs / batch size | 150 / 2 |
 | Weight decay | `1e-4` |
 | Warm-up | 10 epochs, learning rate `1e-5 → 2e-5` |
-| Decay | Cosine schedule to zero |
+| Decay | WarmupCosineLR schedule: cosine decay after warm-up, reaching zero at epoch 150 |
 | Augmentation | 3 transforms sampled per volume from 6 geometric, 5 intensity, and 3 artifact transforms |
 
-<details>
-<summary><strong>Architecture and numerical parameters</strong></summary>
+### Training entry point
 
-- The encoder uses width 48, window size 7, and attention heads `(3, 6, 12, 24)`.
-- The regional path uses a `4 × 4 × 4` grid, eight experts, top-two assignments,
-  and routing temperature 1. Expert capacity is `floor(1.25 * M * k / E) + 1`,
-  where `M` is the number of block descriptors in a minibatch.
-- Overflow retains assignments in minibatch/block order. Accepted loads are
-  normalized by the total accepted assignment count.
-- KAN layers use cubic B-splines with five grid intervals. Expert dropout is 0.5.
+Use the [public SwinUNETR backbone checkpoint](https://github.com/Project-MONAI/research-contributions/tree/main/SwinUNETR/Pretrain)
+to initialize the encoder. `train` loads its parameters before freezing the
+early stages. The weight mapping includes patch embedding, attention projections,
+relative-position biases, MLPs, layer normalization, and the three patch mergers.
+
+```python
+import torch
+from torch.utils.data import DataLoader
+
+from models import SCoRE
+from train import train
+
+weights_url = (
+    "https://github.com/Project-MONAI/MONAI-extra-test-data/"
+    "releases/download/0.8.1/model_swinvit.pt"
+)
+pretrained_weights = torch.hub.load_state_dict_from_url(
+    weights_url, map_location="cpu", weights_only=True,
+)
+
+# Each dataset item contains (V, y_seg, y_cls), without a batch dimension.
+batches = DataLoader(dataset, batch_size=2, shuffle=True)
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+model = SCoRE().to(device)
+model, criterion = train(model, batches, pretrained_weights=pretrained_weights)
+```
+
+The dataset supplies localized volumes and aligned masks; augmentations are
+applied inside the training loop. Geometric transforms share their sampled
+parameters between each volume and mask, using nearest-neighbor interpolation
+for mask labels.
+
+<details>
+<summary><strong>Algorithm parameters and implementation defaults</strong></summary>
+
+**Specified in the manuscript**
+
+- VOI construction expands the detected extent by 20% in each direction,
+  resamples isotropically, resizes its longest edge to 64 while preserving aspect
+  ratio, and zero-pads to `64 × 64 × 64` (Section III-B).
+- Four encoder stages produce `C`, `2C`, `4C`, and `8C` channels at half,
+  quarter, eighth, and sixteenth input resolution (Section III-C2).
+- WRT-FPN uses `1 × 1 × 1` channel alignment with batch normalization, adjacent-scale
+  SAF, and channel-then-spatial attention. Its channel MLP receives the sum of
+  average and maximum descriptors, and spatial attention uses a `1 × 1 × 1`
+  convolution (Figure 3).
+- The decoder outputs two-channel background/WT logits. Regional reasoning uses
+  a `4 × 4 × 4` grid, eight experts, top-two assignments, and routing temperature
+  1. Expert capacity is `floor(1.25 * M * k / E) + 1`, where `M` is the number of
+  block descriptors in a minibatch (Section III-D).
+- AUFLoss uses `epsilon_max = 0.1`, `beta = 1`, and `gamma = 2`. Four intermediate
+  heads receive equally weighted AUFLoss and `KL(student ∥ final)` terms;
+  the joint objective weights the balancing loss by `0.01` (Section III-E).
+
+**Additional implementation defaults**
+
+The manuscript does not give numerical values for every implementation detail.
+The repository sets these defaults explicitly:
+
+- Encoder width 48, window size 7, attention depths `(2, 2, 2, 2)`, and attention
+  heads `(3, 6, 12, 24)`; the first two encoder stages are frozen during training.
+- KAN layers use cubic B-splines with five grid intervals; expert dropout is 0.5.
+- Capacity overflow retains assignments in minibatch/block order. Accepted loads
+  are normalized by the total accepted assignment count.
 - Soft Dice uses squared normalization with smoothing `1e-5`.
-- VOI construction uses the finest input voxel spacing for isotropic resampling,
-  expands each side of the detected extent by 20%, preserves aspect ratio when
-  resizing, and symmetrically zero-pads to the input shape.
-- `freeze_stages` selects the early encoder stages to freeze, with a default of two.
+- VOI resampling uses the finest input voxel spacing, followed by symmetric padding.
+- The six geometric transforms are three axis flips, zoom, rotation, and translation.
+  The five intensity transforms are Gaussian noise, Gaussian smoothing, shift,
+  scale, and contrast adjustment; artifacts are bias fields, Gibbs ringing,
+  and K-space spikes. Their numerical ranges are set in `data_augmentation.py`.
+- MONAI 1.4.0 and torchvision 0.19.0 provide the augmentation and ResNet-50 components.
 
 </details>
 

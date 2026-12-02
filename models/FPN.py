@@ -13,7 +13,7 @@ from torch.nn import functional as functional
 
 
 class ChannelAttention(nn.Module):
-    """Shared channel projection of global average and maximum descriptors."""
+    """Project the summed average/maximum descriptors, as in Figure 3(c)."""
 
     def __init__(self, channels: int, reduction: int = 4):
         super().__init__()
@@ -27,14 +27,14 @@ class ChannelAttention(nn.Module):
     def forward(self, x: Tensor) -> Tensor:
         average = x.mean(dim=(2, 3, 4))
         maximum = x.amax(dim=(2, 3, 4))
-        weights = torch.sigmoid(self.projection(average) + self.projection(maximum))
+        weights = torch.sigmoid(self.projection(average + maximum))
         return weights[:, :, None, None, None]
 
 
 class SpatialAttention(nn.Module):
     """Spatial convolution of channel-average and channel-maximum responses."""
 
-    def __init__(self, kernel_size: int = 7):
+    def __init__(self, kernel_size: int = 1):
         super().__init__()
         if kernel_size % 2 != 1:
             raise ValueError("Spatial attention uses an odd kernel size.")
@@ -50,7 +50,7 @@ class SpatialAttention(nn.Module):
 class SCAM(nn.Module):
     """Sequential channel and spatial response recalibration."""
 
-    def __init__(self, channels: int, reduction: int = 4, spatial_kernel: int = 7):
+    def __init__(self, channels: int, reduction: int = 4, spatial_kernel: int = 1):
         super().__init__()
         self.channel_attention = ChannelAttention(channels, reduction)
         self.spatial_attention = SpatialAttention(spatial_kernel)
@@ -63,14 +63,9 @@ class SCAM(nn.Module):
 class SAF(nn.Module):
     """Align adjacent scales, sum their features, and apply SCAM refinement."""
 
-    def __init__(self, channels: int, reduction: int = 4, spatial_kernel: int = 7):
+    def __init__(self, channels: int, reduction: int = 4, spatial_kernel: int = 1):
         super().__init__()
         self.scam = SCAM(channels, reduction, spatial_kernel)
-        self.refinement = nn.Sequential(
-            nn.Conv3d(channels, channels, 3, padding=1, bias=False),
-            nn.BatchNorm3d(channels),
-            nn.ReLU(),
-        )
 
     def forward(
         self,
@@ -87,7 +82,7 @@ class SAF(nn.Module):
             )
         if higher_resolution is not None:
             fused = fused + functional.adaptive_avg_pool3d(higher_resolution, target_size)
-        return self.refinement(self.scam(fused))
+        return self.scam(fused)
 
 
 class WRTFPN(nn.Module):
@@ -103,14 +98,16 @@ class WRTFPN(nn.Module):
         in_channels: Sequence[int],
         fpn_channels: int = 48,
         reduction: int = 4,
-        spatial_kernel: int = 7,
+        spatial_kernel: int = 1,
     ):
         super().__init__()
         if len(in_channels) != 4:
             raise ValueError("WRT-FPN combines the four encoder scales.")
         self.fpn_channels = fpn_channels
         self.channel_alignment = nn.ModuleList(
-            nn.Conv3d(channels, fpn_channels, 1) for channels in in_channels
+            nn.Sequential(nn.Conv3d(channels, fpn_channels, 1),
+                          nn.BatchNorm3d(fpn_channels))
+            for channels in in_channels
         )
         self.saf_modules = nn.ModuleList(
             SAF(fpn_channels, reduction, spatial_kernel) for _ in in_channels

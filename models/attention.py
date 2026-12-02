@@ -50,6 +50,19 @@ class WindowAttention3D(nn.Module):
         self.W_K = nn.Linear(channels, channels)
         self.W_V = nn.Linear(channels, channels)
         self.W_O = nn.Linear(channels, channels)
+        wd, wh, ww = self.window_size
+        self.relative_position_bias_table = nn.Parameter(
+            torch.zeros((2 * wd - 1) * (2 * wh - 1) * (2 * ww - 1), num_heads)
+        )
+        coordinates = torch.stack(torch.meshgrid(
+            torch.arange(wd), torch.arange(wh), torch.arange(ww), indexing="ij"
+        )).flatten(1)
+        offsets = coordinates[:, :, None] - coordinates[:, None, :]
+        position_index = ((offsets[0] + wd - 1) * (2 * wh - 1) * (2 * ww - 1)
+                          + (offsets[1] + wh - 1) * (2 * ww - 1)
+                          + offsets[2] + ww - 1)
+        self.register_buffer("relative_position_index", position_index, persistent=False)
+        nn.init.trunc_normal_(self.relative_position_bias_table, std=0.02)
         self.attention_dropout = nn.Dropout(attention_dropout)
         self.projection_dropout = nn.Dropout(projection_dropout)
 
@@ -87,6 +100,11 @@ class WindowAttention3D(nn.Module):
         K = self.W_K(T).reshape(-1, N, self.num_heads, head_dim).transpose(1, 2)
         V = self.W_V(T).reshape(-1, N, self.num_heads, head_dim).transpose(1, 2)
         scores = (Q @ K.transpose(-2, -1)) * self.scale
+        # Preserve the relative-position lookup used by the SwinUNETR backbone.
+        bias = self.relative_position_bias_table[
+            self.relative_position_index[:N, :N].reshape(-1)
+        ].reshape(N, N, self.num_heads).permute(2, 0, 1)
+        scores = scores + bias[None]
         blocked = self._mask(spatial_shape, padded_shape, window, shift, x.device)
         scores = scores.reshape(B, num_windows, self.num_heads, N, N)
         scores = scores.masked_fill(blocked[None, :, None], torch.finfo(scores.dtype).min)
@@ -160,7 +178,7 @@ class FourStageEncoder(nn.Module):
         if len(depths) != 4 or len(num_heads) != 4 or any(d < 2 or d % 2 for d in depths):
             raise ValueError("Four stages with complete W-MSA/SW-MSA pairs are required.")
         self.patch_embed = nn.Conv3d(in_channels, feature_size, kernel_size=2, stride=2)
-        self.patch_normalization = nn.LayerNorm(feature_size)
+        self.patch_normalization = nn.Identity()
         channels = [feature_size * 2 ** i for i in range(4)]
         self.stages = nn.ModuleList(
             nn.Sequential(*[WindowTransformerBlock(c, h, window_size, mlp_ratio,

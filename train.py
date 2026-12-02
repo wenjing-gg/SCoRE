@@ -11,6 +11,63 @@ from models.localization import slice_presence_targets
 from models.loss import MultiTaskLoss
 
 
+def initialize_swinunetr_backbone(encoder, pretrained_weights):
+    """Initialize the four stages from public MONAI SwinUNETR parameters.
+
+    Accept a loaded checkpoint containing ``state_dict`` or the state dictionary
+    itself. The public pretraining checkpoint uses ``module.`` prefixes; MONAI
+    network checkpoints use ``swinViT.``. Every parameter in this encoder is
+    transferred. The source decoder and its final 1/32-scale downsample are not
+    part of the four-scale encoder described in Section III-C2.
+    """
+    source = pretrained_weights.get("state_dict", pretrained_weights)
+    source = {key.removeprefix("module.").removeprefix("swinViT."): value
+              for key, value in source.items()}
+    mapped = {}
+    for parameter in ("weight", "bias"):
+        mapped[f"patch_embed.{parameter}"] = source[f"patch_embed.proj.{parameter}"]
+
+    for stage_index, stage in enumerate(encoder.stages):
+        for pair_index, _ in enumerate(stage):
+            target = f"stages.{stage_index}.{pair_index}."
+            for sublayer, (attention, suffix) in enumerate((("W_MSA", "w"),
+                                                           ("SW_MSA", "sw"))):
+                block_index = 2 * pair_index + sublayer
+                origin = f"layers{stage_index + 1}.0.blocks.{block_index}."
+                mapped[target + attention + ".relative_position_bias_table"] = (
+                    source[origin + "attn.relative_position_bias_table"]
+                )
+                for parameter in ("weight", "bias"):
+                    for projection, value in zip(
+                        ("W_Q", "W_K", "W_V"),
+                        source[origin + f"attn.qkv.{parameter}"].chunk(3, dim=0),
+                    ):
+                        mapped[target + f"{attention}.{projection}.{parameter}"] = value
+                    mapped[target + f"{attention}.W_O.{parameter}"] = (
+                        source[origin + f"attn.proj.{parameter}"]
+                    )
+                    mapped[target + f"LN_{suffix}.{parameter}"] = source[
+                        origin + f"norm1.{parameter}"
+                    ]
+                    mapped[target + f"LN_mlp_{suffix}.{parameter}"] = source[
+                        origin + f"norm2.{parameter}"
+                    ]
+                    for layer, sequential_index in ((1, 0), (2, 3)):
+                        key = origin + f"mlp.fc{layer}.{parameter}"
+                        if key not in source:
+                            key = origin + f"mlp.linear{layer}.{parameter}"
+                        mapped[target + f"MLP_{suffix}.{sequential_index}.{parameter}"] = source[key]
+
+    for index, _ in enumerate(encoder.patch_mergers):
+        origin = f"layers{index + 1}.0.downsample."
+        mapped[f"patch_mergers.{index}.projection.weight"] = source[origin + "reduction.weight"]
+        for parameter in ("weight", "bias"):
+            mapped[f"patch_mergers.{index}.normalization.{parameter}"] = source[
+                origin + f"norm.{parameter}"
+            ]
+    encoder.load_state_dict(mapped, strict=True)
+
+
 def learning_rate(epoch: int, epochs: int = 150) -> float:
     """One-based epoch schedule with ten warm-up epochs and cosine decay."""
     if not 1 <= epoch <= epochs or epochs <= 10:
@@ -20,14 +77,16 @@ def learning_rate(epoch: int, epochs: int = 150) -> float:
     return 0.5 * 2e-5 * (1 + math.cos(math.pi * (epoch - 10) / (epochs - 10)))
 
 
-def make_optimizer(model, criterion, freeze_stages: int = 2):
-    """Freeze early Swin stages and optimize model parameters and task weights.
+def make_optimizer(model, criterion, pretrained_weights, freeze_stages: int = 2):
+    """Initialize the backbone, freeze early stages, and build AdamW.
 
     freeze_stages selects the initial encoder stages, counting from the finest
-    scale. Public pretrained backbone tensors can be loaded with load_state_dict.
+    scale. The paper specifies early-stage freezing; two is this implementation's
+    default. Auxiliary heads and deeper encoder stages remain trainable.
     """
     if not 0 <= freeze_stages < 4:
         raise ValueError("Freeze zero to three early encoder stages.")
+    initialize_swinunetr_backbone(model.encoder, pretrained_weights)
     if freeze_stages:
         model.encoder.patch_embed.requires_grad_(False)
         model.encoder.patch_normalization.requires_grad_(False)
@@ -36,12 +95,9 @@ def make_optimizer(model, criterion, freeze_stages: int = 2):
     for merger in model.encoder.patch_mergers[:max(0, freeze_stages - 1)]:
         merger.requires_grad_(False)
     return AdamW(
-        [
-            {"params": [p for p in model.parameters() if p.requires_grad],
-             "weight_decay": 1e-4},
-            {"params": criterion.parameters(), "weight_decay": 0.0},
-        ],
+        [p for p in model.parameters() if p.requires_grad] + list(criterion.parameters()),
         lr=1e-5,
+        weight_decay=1e-4,
     )
 
 
@@ -74,10 +130,14 @@ def train_epoch(model, criterion, optimizer, batches, epoch,
         optimizer.step()
 
 
-def train(model, batches, *, epochs=150, freeze_stages=2):
-    """Train on a re-iterable minibatch collection using the paper schedule."""
+def train(model, batches, *, pretrained_weights, epochs=150, freeze_stages=2):
+    """Initialize from public weights, then train with the paper schedule.
+
+    batches is a re-iterable collection with batch size two. pretrained_weights
+    is the loaded public SwinUNETR checkpoint passed to the backbone initializer.
+    """
     criterion = MultiTaskLoss().to(next(model.parameters()).device)
-    optimizer = make_optimizer(model, criterion, freeze_stages)
+    optimizer = make_optimizer(model, criterion, pretrained_weights, freeze_stages)
     augmentation = PairedAugmentation(k=3)
     for epoch in range(1, epochs + 1):
         train_epoch(model, criterion, optimizer, batches, epoch, augmentation, epochs)
